@@ -1,2 +1,5 @@
+# Free mode and paper trading need nothing from this file (standard library only).
+# Live orders:
 py-clob-client>=0.34.6,<0.35
+# Optional: read settings from .env
 python-dotenv>=1.0

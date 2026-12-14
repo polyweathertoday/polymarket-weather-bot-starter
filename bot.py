@@ -3,26 +3,27 @@
 polymarket-weather-bot-starter
 ==============================
 
-Pairs PolyWeather's observed airport temperatures with Polymarket's daily
-"Highest temperature in <city>" markets and flags buckets whose price
-disagrees with what has already been observed.
+Pairs PolyWeather airport observations with Polymarket's daily
+"Highest temperature in <city>" markets, prices every temperature bracket with
+a small transparent model, and prints the brackets the market misprices.
 
-    PolyWeather /api/open/v1/weather/latest      running daily high, every city
-    PolyWeather /api/open/v1/weather/{icao}/window   minute-level runway sensors
-    Polymarket Gamma API                         today's event and its buckets
-    Polymarket CLOB (py-clob-client)             order books, and orders when live
+    Free mode (no key)    https://www.polyweather.today/api/pub/{icao}
+                          METARs with T-groups, running daily high, runway
+                          sensors held back 10 minutes. Paper trading only.
+    Key mode              https://www.polyweather.today/api/open/v1
+                          /weather/latest (all cities) and /{icao}/window
+                          (real-time minute-level runway sensors).
+    Polymarket            Gamma API (events, brackets, quotes) and the public
+                          CLOB order book; py-clob-client only for live orders.
 
-The signal is deliberately simple and deterministic: a daily high can only go
-up, so once the observed high (converted and rounded exactly as the market
-rules say) is past a bucket's upper bound, that bucket cannot win. If the
-market still prices it above ~0, that is a mispricing. Build your own model on
-top of this; this file is a starting point, not a strategy.
+Free mode needs nothing installed beyond Python 3.9+:
 
-DRY_RUN=true (the default) only prints signals. Nothing is ever signed or
-sent unless DRY_RUN=false AND a Polymarket private key is configured.
+    python3 bot.py --once
 
-Run:   python3 bot.py          (loop every POLL_SECONDS)
-       python3 bot.py --once   (one pass, then exit)
+Nothing is ever signed or sent unless a key is set, DRY_RUN=false, a
+Polymarket private key is configured, and the signal is "locked" (decided by
+what has already been observed). Model-based signals are always paper-only.
+This file is a starting point, not a strategy.
 """
 from __future__ import annotations
 
@@ -37,9 +38,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import ROUND_FLOOR, Decimal
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from zoneinfo import ZoneInfo
 
 try:  # optional: read settings from a local .env file
@@ -49,24 +50,34 @@ try:  # optional: read settings from a local .env file
 except ImportError:
     pass
 
-POLYWEATHER_API = "https://www.polyweather.today/api/open/v1"
-DEVELOPERS_URL = "https://www.polyweather.today/developers"
+VERSION = "1.0.0"
+USER_AGENT = f"polyweather-bot-starter/{VERSION}"
+SITE = "https://www.polyweather.today"
+POLYWEATHER_API = f"{SITE}/api/open/v1"
+PUBLIC_API = f"{SITE}/api/pub"
+DEVELOPERS_URL = f"{SITE}/developers"
+MCP_SERVER_URL = "https://www.npmjs.com/package/@polyweathertoday/mcp-server"
 GAMMA_API = "https://gamma-api.polymarket.com"
 CLOB_HOST = "https://clob.polymarket.com"
 POLYGON_CHAIN_ID = 137
-USER_AGENT = "polymarket-weather-bot-starter/0.1"
+
+FREE_MODE_NOTE = (
+    "Free mode: no POLYWEATHER_API_KEY, so this run uses the public feed, one station per request.\n"
+    "Runway-sensor readings on the public feed are held back 10 minutes, so all signals are paper-only.\n"
+    f"For real-time runway telemetry and multi-city /latest, get a key: {DEVELOPERS_URL}"
+)
 
 
 # ── Cities ──────────────────────────────────────────────────────────────────
-# key = the city part of Polymarket's event slug
-#       "highest-temperature-in-{key}-on-{month}-{day}-{year}"
+# key  = the city part of Polymarket's event slug
+#        "highest-temperature-in-{key}-on-{month}-{day}-{year}"
 # icao = the station named in that market's resolution rules. Always re-read
 #        the rules of the market you trade: stations and rules can change.
 @dataclass(frozen=True)
 class City:
     key: str
     icao: str
-    unit: str  # "F" or "C": the unit the buckets are written in
+    unit: str  # "F" or "C": the unit the brackets are written in
     tz: str  # the station's local time zone (the market's calendar day)
 
 
@@ -106,36 +117,38 @@ def _env_num(name: str, default: float) -> float:
 
 @dataclass
 class Settings:
-    api_key: str
+    api_key: str  # "" = free mode
     dry_run: bool
     cities: list[City]
-    poll_seconds: float
-    min_edge: float
-    safety_margin: int
-    max_order_usd: float
-    private_key: str
-    funder: str
-    signature_type: int
+    poll_seconds: float = 60
+    min_edge: float = 0.05
+    safety_margin: int = 1
+    max_order_usd: float = 5
+    private_key: str = ""
+    funder: str = ""
+    signature_type: int = 0
+
+    @property
+    def free(self) -> bool:
+        return not self.api_key
 
     @classmethod
-    def from_env(cls) -> "Settings":
+    def from_env(cls, force_dry_run: bool = False) -> "Settings":
         api_key = os.environ.get("POLYWEATHER_API_KEY", "").strip()
-        if not api_key:
-            sys.exit(
-                "POLYWEATHER_API_KEY is not set.\n"
-                f"Get an API key at {DEVELOPERS_URL}, then put it in .env (see .env.example)."
-            )
         names = [n.strip().lower() for n in os.environ.get("CITIES", "nyc,chicago,miami,london").split(",") if n.strip()]
         unknown = [n for n in names if n not in CITIES]
         if unknown:
             sys.exit(f"Unknown CITIES entries: {', '.join(unknown)}. Known: {', '.join(CITIES)}")
+        dry_run = force_dry_run or _env_bool("DRY_RUN", True)
+        if not api_key and not dry_run:
+            print(f"DRY_RUN=false needs a POLYWEATHER_API_KEY ({DEVELOPERS_URL}); running paper-only.")
         return cls(
             api_key=api_key,
-            dry_run=_env_bool("DRY_RUN", True),
+            dry_run=dry_run or not api_key,  # the delayed free feed never trades
             cities=[CITIES[n] for n in names],
             # PolyWeather data updates about once a minute; polling faster gains nothing.
             poll_seconds=max(30.0, _env_num("POLL_SECONDS", 60)),
-            min_edge=_env_num("MIN_EDGE", 0.02),
+            min_edge=_env_num("MIN_EDGE", 0.05),
             safety_margin=int(_env_num("SAFETY_MARGIN", 1)),
             max_order_usd=_env_num("MAX_ORDER_USD", 5),
             private_key=os.environ.get("POLYMARKET_PRIVATE_KEY", "").strip(),
@@ -155,19 +168,19 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _opener = urllib.request.build_opener(_NoRedirect)
 
 
+def _http_json(url: str, headers: dict[str, str], timeout: float = 15) -> Any:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json", **headers})
+    with _opener.open(req, timeout=timeout) as r:
+        return json.load(r)
+
+
 class PolyWeatherError(Exception):
     def __init__(self, message: str, status: Optional[int] = None, code: str = "", fatal: bool = False, retry_after: float = 0):
         super().__init__(message)
         self.status = status
         self.code = code
-        self.fatal = fatal  # no point retrying: fix the key / plan / IP first
+        self.fatal = fatal  # no point retrying: fix the key / plan / IP / network first
         self.retry_after = retry_after
-
-
-def _http_json(url: str, headers: dict[str, str], timeout: float = 15) -> Any:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json", **headers})
-    with _opener.open(req, timeout=timeout) as r:
-        return json.load(r)
 
 
 def describe_polyweather_error(status: int, body: dict, headers: Any) -> PolyWeatherError:
@@ -179,10 +192,16 @@ def describe_polyweather_error(status: int, body: dict, headers: Any) -> PolyWea
             f"Usually the network you call from (VPN, proxy, datacenter IP). Contact PolyWeather via {DEVELOPERS_URL}.",
             status, "firewall", fatal=True,
         )
+    if status == 401 and code == "login_required":
+        return PolyWeatherError(
+            f"This station is not in the free public feed. Every supported station is available with a key: {DEVELOPERS_URL}",
+            status, code,
+        )
     if status == 401:
         return PolyWeatherError(
             f"PolyWeather rejected POLYWEATHER_API_KEY (HTTP 401, {code or 'unauthorized'}). "
-            f"Check the full pmw_live_… key, or create a new one at {DEVELOPERS_URL}.",
+            f"Check the full pmw_live_… key, or create a new one at {DEVELOPERS_URL}. "
+            "Leave POLYWEATHER_API_KEY empty to run in free mode.",
             status, code, fatal=True,
         )
     if status == 402:
@@ -209,21 +228,19 @@ def describe_polyweather_error(status: int, body: dict, headers: Any) -> PolyWea
         except ValueError:
             retry = 60
         return PolyWeatherError(
-            f"PolyWeather rate limit reached (HTTP 429, {body.get('scope') or 'per-minute'}); pausing {retry:.0f} s. "
-            f"Plan limits are listed at {DEVELOPERS_URL}.",
+            f"PolyWeather rate limit reached (HTTP 429); pausing {retry:.0f} s. Plan limits: {DEVELOPERS_URL}",
             status, code or "rate_limited", retry_after=retry,
         )
     return PolyWeatherError(f"PolyWeather request failed (HTTP {status}{', ' + code if code else ''}).", status, code)
 
 
 class PolyWeather:
-    """Minimal client for https://www.polyweather.today/api/open/v1 (see /openapi.json)."""
+    """Minimal client for the free public feed and the paid API (see /openapi.json)."""
 
-    def __init__(self, api_key: str):
-        self._auth = {"Authorization": f"Bearer {api_key}"}
+    def __init__(self, api_key: str = ""):
+        self._auth = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
-    def _get(self, path: str, params: Optional[dict] = None) -> dict:
-        url = POLYWEATHER_API + path + ("?" + urllib.parse.urlencode(params) if params else "")
+    def _get(self, url: str) -> dict:
         try:
             return _http_json(url, self._auth)
         except urllib.error.HTTPError as e:
@@ -235,17 +252,122 @@ class PolyWeather:
         except (urllib.error.URLError, TimeoutError) as e:
             raise PolyWeatherError(f"Could not reach PolyWeather: {getattr(e, 'reason', e)}") from None
 
+    # Free public feed: one station, no key, never /latest.
+    def public(self, icao: str) -> dict:
+        return self._get(f"{PUBLIC_API}/{urllib.parse.quote(icao)}")
+
+    # Paid API.
     def latest_all(self) -> dict:
         """Every city's latest in one call (API Pro)."""
-        return self._get("/weather/latest")
+        return self._get(f"{POLYWEATHER_API}/weather/latest")
 
     def latest(self, icao: str) -> dict:
-        """One city's latest (every plan)."""
-        return self._get(f"/weather/{icao}/latest")
+        return self._get(f"{POLYWEATHER_API}/weather/{urllib.parse.quote(icao)}/latest")
 
     def window(self, icao: str, limit: int = 30) -> dict:
-        """Minute-level runway-sensor readings, newest first (every plan)."""
-        return self._get(f"/weather/{icao}/window", {"limit": limit})
+        """Minute-level runway-sensor readings, newest first."""
+        return self._get(f"{POLYWEATHER_API}/weather/{urllib.parse.quote(icao)}/window?limit={limit}")
+
+
+# ── Observations ────────────────────────────────────────────────────────────
+def _num(v: Any) -> Optional[float]:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+
+
+def _time(s: Any) -> Optional[datetime]:
+    if not isinstance(s, str) or not s:
+        return None
+    try:
+        t = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+def tgroup_c(raw: Optional[str]) -> Optional[float]:
+    """Temperature from a METAR's T-group remark, in tenths of °C: T01390133 → 13.9, T10171022 → -1.7."""
+    m = re.search(r"\bT([01])(\d{3})[01]\d{3}\b", raw or "")
+    if not m:
+        return None
+    v = int(m.group(2)) / 10
+    return -v if m.group(1) == "1" else v
+
+
+def _mean(values: Any) -> Optional[float]:
+    v = [x for x in (values.values() if isinstance(values, dict) else []) if _num(x) is not None]
+    return round(sum(v) / len(v), 1) if v else None
+
+
+def _rate_per_hour(points: list[tuple[datetime, float]], min_hours: float = 0.25) -> float:
+    """°C per hour between the newest and oldest point (newest first)."""
+    if len(points) < 2:
+        return 0.0
+    (t0, v0), (t1, v1) = points[0], points[-1]
+    hours = (t0 - t1).total_seconds() / 3600
+    return (v0 - v1) / hours if hours >= min_hours else 0.0
+
+
+@dataclass
+class Observation:
+    icao: str
+    high_c: Optional[float]  # running daily high (routine METARs, local day)
+    high_at: Optional[datetime]
+    current_c: Optional[float]  # best "now" temperature for the model
+    current_src: str
+    current_at: Optional[datetime]
+    trend_c_per_h: float
+    metar_raw: Optional[str] = None
+    runway_c: Optional[float] = None
+    runway_at: Optional[datetime] = None
+    runway_delay_min: int = 0  # 0 = real time
+
+
+def observation_from_public(icao: str, d: dict) -> Observation:
+    """From the free /api/pub/{icao} payload."""
+    metars = [m for m in (d.get("metars") or []) if isinstance(m, dict) and m.get("source") != "wethr"]
+    rows = []
+    for m in metars:
+        t = _time(m.get("_at"))
+        c = tgroup_c(m.get("raw_ob"))
+        rows.append((t, c if c is not None else _num(m.get("temperature_c")), c is not None, m.get("raw_ob")))
+    newest = rows[0] if rows else (None, None, False, None)
+    recent = [(t, c) for t, c, _, _ in rows if t and c is not None and newest[0] and newest[0] - t <= timedelta(hours=3)]
+
+    runway = next(
+        (r for r in (d.get("runway_minutes") or []) if isinstance(r, dict) and not r.get("locked") and isinstance(r.get("ends"), dict)),
+        None,
+    )
+    dh = d.get("daily_high") if isinstance(d.get("daily_high"), dict) else {}
+    return Observation(
+        icao=icao,
+        high_c=_num(dh.get("temperature_c")),
+        high_at=_time(dh.get("_at")),
+        current_c=newest[1],
+        current_src="METAR T-group" if newest[2] else "METAR",
+        current_at=newest[0],
+        trend_c_per_h=_rate_per_hour(recent, min_hours=0.75),
+        metar_raw=newest[3],
+        runway_c=_mean(runway.get("ends")) if runway else None,
+        runway_at=_time(runway.get("_at")) if runway else None,
+        runway_delay_min=int(_num(d.get("locked_window_minutes")) or 10),
+    )
+
+
+def observation_from_api(icao: str, latest: dict, window: dict) -> Observation:
+    """From /weather/latest (or /{icao}/latest) plus /{icao}/window."""
+    pts = [(t, p["mean"]) for p in (window.get("points") or []) if (t := _time(p.get("at"))) and _num(p.get("mean")) is not None]
+    runway_c = pts[0][1] if pts else _num(latest.get("runway_temp_c"))
+    return Observation(
+        icao=icao,
+        high_c=_num(latest.get("daily_high_c")),
+        high_at=_time(latest.get("daily_high_at")),
+        current_c=runway_c if runway_c is not None else _num(latest.get("metar_temp_c")),
+        current_src="runway sensors" if runway_c is not None else "METAR",
+        current_at=pts[0][0] if pts else _time(latest.get("metar_at")),
+        trend_c_per_h=_rate_per_hour(pts),
+        runway_c=runway_c,
+        runway_at=pts[0][0] if pts else _time(latest.get("runway_at")),
+    )
 
 
 # ── Market rules ────────────────────────────────────────────────────────────
@@ -283,7 +405,7 @@ _MONTHS = ["january", "february", "march", "april", "may", "june", "july", "augu
            "september", "october", "november", "december"]
 
 
-def event_slug(city: City, day: date) -> str:
+def event_slug(city: City, day: Any) -> str:
     return f"highest-temperature-in-{city.key}-on-{_MONTHS[day.month - 1]}-{day.day}-{day.year}"
 
 
@@ -295,10 +417,12 @@ class Bucket:
     yes_token: str
     no_token: str
     neg_risk: bool
+    yes_bid: Optional[float] = None
+    yes_ask: Optional[float] = None
 
 
 def fetch_buckets(slug: str) -> list[Bucket]:
-    """Today's event from the Gamma API, as tradable buckets."""
+    """Today's event from the Gamma API, with each bracket's current quote."""
     data = _http_json(f"{GAMMA_API}/events?{urllib.parse.urlencode({'slug': slug})}", {})
     if not data:
         return []
@@ -307,13 +431,57 @@ def fetch_buckets(slug: str) -> list[Bucket]:
         if m.get("closed") or not m.get("active", True):
             continue
         rng = parse_bucket(m.get("groupItemTitle") or "")
-        outcomes = json.loads(m.get("outcomes") or "[]")
+        outcomes = [str(o).lower() for o in json.loads(m.get("outcomes") or "[]")]
         tokens = json.loads(m.get("clobTokenIds") or "[]")
         if not rng or len(outcomes) != 2 or len(tokens) != 2:
             continue
-        yes_i = [o.lower() for o in outcomes].index("yes") if "yes" in [o.lower() for o in outcomes] else 0
-        out.append(Bucket(m["groupItemTitle"], rng[0], rng[1], tokens[yes_i], tokens[1 - yes_i], bool(m.get("negRisk"))))
+        yes_i = outcomes.index("yes") if "yes" in outcomes else 0
+        out.append(Bucket(
+            m["groupItemTitle"], rng[0], rng[1], tokens[yes_i], tokens[1 - yes_i], bool(m.get("negRisk")),
+            _num(m.get("bestBid")), _num(m.get("bestAsk")),
+        ))
     return out
+
+
+def fetch_book(token_id: str) -> dict:
+    """Public CLOB order book: {asks: [{price, size}], bids, tick_size, min_order_size}."""
+    return _http_json(f"{CLOB_HOST}/book?{urllib.parse.urlencode({'token_id': token_id})}", {})
+
+
+# ── Model ───────────────────────────────────────────────────────────────────
+# A deliberately small baseline. The final high is max(running high, Y), where
+# Y = now + expected further rise + noise. The rise comes from the recent trend
+# and the hours left before a typical afternoon peak; uncertainty grows with
+# those hours. Replace this with your own model: it is the part that matters.
+PEAK_HOUR = 16.0  # local hour the daily high typically falls before
+TREND_CARRY = 0.6  # share of the current warming rate expected to continue to the peak
+
+
+def _phi(x: float) -> float:
+    return 0.5 * (1 + math.erf(x / math.sqrt(2)))
+
+
+def _to_c(v: float, unit: str) -> float:
+    return (v - 32) * 5 / 9 if unit == "F" else v
+
+
+def bracket_probabilities(city: City, buckets: list[Bucket], obs: Observation, now: datetime) -> list[float]:
+    """Model probability that each bracket wins."""
+    local = now.astimezone(ZoneInfo(city.tz))
+    hours_left = max(0.0, PEAK_HOUR - (local.hour + local.minute / 60))
+    cur = obs.current_c if obs.current_c is not None else obs.high_c
+    mu = cur + max(obs.trend_c_per_h, 0.0) * hours_left * TREND_CARRY
+    sigma = 0.3 + 0.5 * math.sqrt(hours_left)
+    settled_high = settled_value(obs.high_c, city.unit)
+
+    def cdf(k: float) -> float:  # P(settled final high <= k)
+        if k == math.inf:
+            return 1.0
+        if k == -math.inf or settled_high > k:
+            return 0.0  # the high has already passed k
+        return _phi((_to_c(k + 0.5, city.unit) - mu) / sigma)
+
+    return [max(0.0, cdf(b.upper) - cdf(b.lower - 1)) for b in buckets]
 
 
 # ── Signals ─────────────────────────────────────────────────────────────────
@@ -321,88 +489,94 @@ def fetch_buckets(slug: str) -> list[Bucket]:
 class Signal:
     city: City
     bucket: Bucket
-    action: str  # "BUY_NO" (bucket can no longer win) or "BUY_YES" (bucket already won)
+    action: str  # "BUY_YES" or "BUY_NO"
     token_id: str
-    reason: str
-    ask: Optional[float] = None
+    fair: float  # model value of the side being bought
+    ask: float
+    locked: bool  # decided by what has already been observed (live-eligible)
+    reason: str = ""
     ask_size: float = 0.0
-    edge: float = 0.0
     tick_size: str = "0.01"
     min_size: float = 5.0
 
+    @property
+    def edge(self) -> float:
+        return round(self.fair - self.ask, 4)
 
-def find_locked_buckets(city: City, buckets: list[Bucket], high_c: float, margin: int) -> list[Signal]:
-    """Buckets the observed daily high has already decided.
 
-    The high can only rise, so a bucket whose upper bound the settled high has
-    passed can no longer win, and an open-ended "X or higher" bucket it has
+def find_locked_buckets(city: City, buckets: list[Bucket], high_c: float, margin: int) -> list[tuple[Bucket, str, str]]:
+    """Brackets the observed daily high has already decided, as (bucket, action, reason).
+
+    The high can only rise, so a bracket whose upper bound the settled high has
+    passed can no longer win, and an open-ended "X or higher" bracket it has
     reached has already won. `margin` (whole degrees) keeps a buffer for METAR
     corrections and late reports: 0 = act right at the boundary."""
     v = settled_value(high_c, city.unit)
     out = []
     for b in buckets:
         if v > b.upper + margin:
-            out.append(Signal(city, b, "BUY_NO", b.no_token, f"settled high {v}°{city.unit} > {b.label} upper bound"))
+            out.append((b, "BUY_NO", f"high settles {v}°{city.unit}, above this bracket"))
         elif math.isinf(b.upper) and v >= b.lower + margin:
-            out.append(Signal(city, b, "BUY_YES", b.yes_token, f"settled high {v}°{city.unit} already in {b.label}"))
+            out.append((b, "BUY_YES", f"high settles {v}°{city.unit}, already in this bracket"))
     return out
 
 
-def price_signal(sig: Signal, book: Any, min_edge: float) -> bool:
-    """Fill in the best ask from a py-clob-client OrderBookSummary; True if it is mispriced."""
-    asks = [(float(a.price), float(a.size)) for a in (book.asks or [])]
+def candidate_signals(city: City, buckets: list[Bucket], probs: list[float], obs: Observation, margin: int, min_edge: float) -> list[Signal]:
+    """Brackets whose quoted price is at least min_edge below the model's fair value."""
+    locked = {(b.label, action): why for b, action, why in find_locked_buckets(city, buckets, obs.high_c, margin)}
+    out = []
+    for b, p in zip(buckets, probs):
+        no_ask = round(1 - b.yes_bid, 4) if b.yes_bid is not None else None
+        for action, token, fair, ask in (("BUY_YES", b.yes_token, p, b.yes_ask), ("BUY_NO", b.no_token, 1 - p, no_ask)):
+            if ask is None or ask <= 0 or fair - ask < min_edge:
+                continue
+            why = locked.get((b.label, action))
+            out.append(Signal(city, b, action, token, round(fair, 4), ask, why is not None, why or "model"))
+    return out
+
+
+def confirm_with_book(sig: Signal, book: dict, min_edge: float) -> bool:
+    """Re-price a candidate from the live order book; True if the edge holds."""
+    asks = [(float(a["price"]), float(a["size"])) for a in (book.get("asks") or []) if isinstance(a, dict)]
     if not asks:
         return False
-    sig.ask, sig.ask_size = min(asks)
+    sig.ask = min(p for p, _ in asks)
     sig.ask_size = sum(s for p, s in asks if p == sig.ask)
-    sig.edge = round(1.0 - sig.ask, 4)  # fair value of the locked side is 1.00
-    sig.tick_size = str(book.tick_size or "0.01")
-    sig.min_size = float(book.min_order_size or 5)
+    sig.tick_size = str(book.get("tick_size") or "0.01")
+    sig.min_size = float(book.get("min_order_size") or 5)
     return sig.edge >= min_edge
-
-
-def runway_trend(window: dict) -> tuple[Optional[float], Optional[float]]:
-    """(newest runway mean °C, change over the window in °C) from /window."""
-    pts = [p for p in window.get("points", []) if isinstance(p.get("mean"), (int, float))]
-    if not pts:
-        return None, None
-    return pts[0]["mean"], (round(pts[0]["mean"] - pts[-1]["mean"], 1) if len(pts) > 1 else None)
 
 
 # ── Execution ───────────────────────────────────────────────────────────────
 class Executor:
-    def __init__(self, s: Settings):
-        from py_clob_client.client import ClobClient  # imported here so --help works without it
+    """Prints paper orders; in live mode sends locked signals through py-clob-client."""
 
+    def __init__(self, s: Settings):
         self.s = s
-        self.traded: set[str] = set()
-        self.reader = ClobClient(CLOB_HOST)  # Level 0: public order books only
+        self.done: set[str] = set()
         self.trader = None
         if not s.dry_run:
             if not s.private_key:
                 sys.exit("DRY_RUN=false needs POLYMARKET_PRIVATE_KEY (and POLYMARKET_FUNDER for proxy wallets).")
-            self.trader = ClobClient(
-                CLOB_HOST,
-                chain_id=POLYGON_CHAIN_ID,
-                key=s.private_key,
-                signature_type=s.signature_type,
-                funder=s.funder or None,
-            )
+            try:
+                from py_clob_client.client import ClobClient
+            except ImportError:
+                sys.exit("Live trading needs py-clob-client: pip install -r requirements.txt")
+            self.trader = ClobClient(CLOB_HOST, chain_id=POLYGON_CHAIN_ID, key=s.private_key,
+                                     signature_type=s.signature_type, funder=s.funder or None)
             self.trader.set_api_creds(self.trader.create_or_derive_api_creds())
 
-    def book(self, token_id: str) -> Any:
-        return self.reader.get_order_book(token_id)
-
     def execute(self, sig: Signal) -> None:
-        if sig.token_id in self.traded or sig.ask is None:
+        if sig.token_id in self.done:
             return
         size = math.floor(min(self.s.max_order_usd / sig.ask, sig.ask_size) * 100) / 100
         if size < sig.min_size:
-            print(f"    skip: {size} shares at {sig.ask} is below the market minimum ({sig.min_size})")
+            print(f"      skip: {size} shares at {sig.ask} is below the market minimum ({sig.min_size:g})")
             return
-        if self.trader is None:
-            print(f"    DRY_RUN: would BUY {size} @ {sig.ask} ({sig.action}, token …{sig.token_id[-8:]})")
-            self.traded.add(sig.token_id)
+        self.done.add(sig.token_id)
+        if self.trader is None or not sig.locked:
+            why = "model signal, paper only" if not sig.locked and self.trader is not None else "paper"
+            print(f"      {why}: would BUY {size:g} @ {sig.ask:g} ≈ ${size * sig.ask:.2f}")
             return
         from py_clob_client.clob_types import OrderArgs, PartialCreateOrderOptions
         from py_clob_client.order_builder.constants import BUY
@@ -411,84 +585,123 @@ class Executor:
             OrderArgs(token_id=sig.token_id, price=sig.ask, size=size, side=BUY),
             PartialCreateOrderOptions(tick_size=sig.tick_size, neg_risk=sig.bucket.neg_risk),
         )
-        self.traded.add(sig.token_id)
-        print(f"    ORDER sent: BUY {size} @ {sig.ask} → {resp}")
+        print(f"      ORDER sent: BUY {size:g} @ {sig.ask:g} → {resp}")
 
 
 # ── Main loop ───────────────────────────────────────────────────────────────
-def latest_by_icao(pw: PolyWeather, cities: list[City], state: dict) -> dict[str, dict]:
-    """/weather/latest on API Pro; per-city /weather/{icao}/latest on Basic."""
+def load_observations(s: Settings, pw: PolyWeather, state: dict) -> dict[str, Observation | PolyWeatherError]:
+    out: dict[str, Observation | PolyWeatherError] = {}
+    if s.free:
+        for c in s.cities:
+            try:
+                out[c.icao] = observation_from_public(c.icao, pw.public(c.icao))
+            except PolyWeatherError as e:
+                if e.fatal or e.retry_after:
+                    raise
+                out[c.icao] = e
+        return out
+
+    latest: dict[str, dict] = {}
     if not state.get("basic"):
         try:
-            return {row["city"]: row for row in pw.latest_all().get("cities", [])}
+            latest = {row["city"]: row for row in pw.latest_all().get("cities", [])}
         except PolyWeatherError as e:
             if e.code != "plan_upgrade_required":
                 raise
             print("  /weather/latest needs API Pro; using per-city /weather/{icao}/latest instead.")
             state["basic"] = True
-    return {c.icao: pw.latest(c.icao) for c in cities}
+    for c in s.cities:
+        row = latest.get(c.icao) or (pw.latest(c.icao) if state.get("basic") else {})
+        out[c.icao] = observation_from_api(c.icao, row, pw.window(c.icao, 30))
+    return out
 
 
-def run_once(s: Settings, pw: PolyWeather, ex: Executor, state: dict) -> None:
-    now = datetime.now(timezone.utc)
-    print(f"\n[{now:%Y-%m-%d %H:%M:%S}Z] scanning {len(s.cities)} cities ({'DRY_RUN' if s.dry_run else 'LIVE'})")
-    latest = latest_by_icao(pw, s.cities, state)
+def _hm(t: Optional[datetime]) -> str:
+    return t.astimezone(timezone.utc).strftime("%H:%MZ") if t else "?"
 
+
+def scan_city(s: Settings, city: City, obs: Observation, ex: Executor, now: datetime,
+              buckets_for: Callable[[str], list[Bucket]], book_for: Callable[[str], dict]) -> list[Signal]:
+    tz = ZoneInfo(city.tz)
+    today = now.astimezone(tz).date()
+    # The daily high is for the station's local calendar day: make sure it is
+    # today's before comparing it with today's market.
+    if obs.high_c is None or not obs.high_at or obs.high_at.astimezone(tz).date() != today:
+        print(f"  {city.icao:5} {city.key:8} no daily high yet for {today}")
+        return []
+
+    unit = city.unit
+    line = f"  {city.icao:5} {city.key:8} high {obs.high_c:.1f}°C → {settled_value(obs.high_c, unit)}°{unit}"
+    if obs.current_c is not None:
+        line += f" · now {obs.current_c:.1f}°C ({obs.current_src}, {_hm(obs.current_at)})"
+    line += f" · trend {obs.trend_c_per_h:+.1f}°C/h"
+    print(line)
+    if obs.runway_c is not None and obs.runway_delay_min:
+        print(f"      runway sensors {obs.runway_c:.1f}°C at {_hm(obs.runway_at)} (public feed: {obs.runway_delay_min} min behind)")
+
+    slug = event_slug(city, today)
+    try:
+        buckets = buckets_for(slug)
+    except (urllib.error.URLError, ValueError, TimeoutError) as e:
+        print(f"      could not load Polymarket event {slug}: {e}")
+        return []
+    if not buckets:
+        print(f"      no open Polymarket event {slug}")
+        return []
+
+    probs = bracket_probabilities(city, buckets, obs, now)
+    shown = [f"{b.label} {p:.0%}" for b, p in zip(buckets, probs) if p >= 0.02]
+    print("      model  " + " · ".join(shown))
+
+    confirmed = []
+    for sig in candidate_signals(city, buckets, probs, obs, s.safety_margin, s.min_edge):
+        try:
+            book = book_for(sig.token_id)
+        except (urllib.error.URLError, ValueError, TimeoutError) as e:
+            print(f"      no order book for {sig.bucket.label}: {e}")
+            continue
+        if not confirm_with_book(sig, book, s.min_edge):
+            continue
+        kind = f"locked: {sig.reason}" if sig.locked else "model"
+        print(f"      SIGNAL {sig.action:7} {sig.bucket.label:15} fair {sig.fair:.2f}  ask {sig.ask:.3f}  edge {sig.edge:+.2f}  ({kind})")
+        ex.execute(sig)
+        confirmed.append(sig)
+    return confirmed
+
+
+def run_once(s: Settings, pw: PolyWeather, ex: Executor, state: dict, now: Optional[datetime] = None,
+             buckets_for: Callable[[str], list[Bucket]] = fetch_buckets,
+             book_for: Callable[[str], dict] = fetch_book) -> list[Signal]:
+    now = now or datetime.now(timezone.utc)
+    mode = "FREE · paper" if s.free else ("paper" if s.dry_run else "LIVE")
+    print(f"\n[{now:%Y-%m-%d %H:%M:%S}Z] {len(s.cities)} cities ({mode})")
+    signals: list[Signal] = []
+    observations = load_observations(s, pw, state)
     for city in s.cities:
-        row = latest.get(city.icao)
-        tz = ZoneInfo(city.tz)
-        today = now.astimezone(tz).date()
-        high_c = row.get("daily_high_c") if row else None
-        high_at = row.get("daily_high_at") if row else None
-        # The API's daily high is for the station's local calendar day; make
-        # sure it is today's before comparing it with today's market.
-        if high_c is None or not high_at or datetime.fromisoformat(high_at.replace("Z", "+00:00")).astimezone(tz).date() != today:
-            print(f"  {city.icao:5} {city.key:8} no daily high yet for {today}")
+        obs = observations.get(city.icao)
+        if isinstance(obs, PolyWeatherError):
+            print(f"  {city.icao:5} {city.key:8} {obs}")
             continue
-
-        mean, delta = runway_trend(pw.window(city.icao, 30))
-        trend = f" | runway {mean:.1f}°C ({delta:+.1f} over 30 readings)" if mean is not None and delta is not None else ""
-        v = settled_value(high_c, city.unit)
-        print(f"  {city.icao:5} {city.key:8} high {high_c:.1f}°C → settles {v}°{city.unit}{trend}")
-
-        slug = event_slug(city, today)
-        if slug not in state["events"]:
-            try:
-                state["events"][slug] = fetch_buckets(slug)
-            except (urllib.error.URLError, ValueError) as e:
-                print(f"    could not load Polymarket event {slug}: {e}")
-                continue
-        buckets = state["events"][slug]
-        if not buckets:
-            print(f"    no open Polymarket event {slug}")
-            continue
-
-        if mean is not None and settled_value(mean, city.unit) > v:
-            print(f"    runway sensors already read {settled_value(mean, city.unit)}°{city.unit}: the next METAR may raise the high (watch only)")
-
-        for sig in find_locked_buckets(city, buckets, high_c, s.safety_margin):
-            try:
-                book = ex.book(sig.token_id)
-            except Exception as e:  # py-clob-client raises PolyApiException, e.g. for a market with no book
-                print(f"    no order book for {sig.bucket.label}: {e}")
-                continue
-            if not price_signal(sig, book, s.min_edge):
-                continue
-            print(f"    SIGNAL {sig.action:7} {sig.bucket.label:16} ask {sig.ask:.3f} edge {sig.edge:.3f} ({sig.reason})")
-            ex.execute(sig)
+        if obs is not None:
+            signals += scan_city(s, city, obs, ex, now, buckets_for, book_for)
+    return signals
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="PolyWeather × Polymarket temperature mispricing scanner")
+    ap = argparse.ArgumentParser(description="PolyWeather × Polymarket temperature bracket scanner")
     ap.add_argument("--once", action="store_true", help="scan once and exit")
+    ap.add_argument("--dry-run", action="store_true", help="paper trading only, whatever DRY_RUN says")
     args = ap.parse_args()
 
-    s = Settings.from_env()
+    s = Settings.from_env(force_dry_run=args.dry_run)
     pw = PolyWeather(s.api_key)
     ex = Executor(s)
-    state: dict = {"events": {}, "basic": False}
-    print(f"polymarket-weather-bot-starter: {'DRY_RUN (signals only)' if s.dry_run else 'LIVE TRADING'}; "
-          f"cities {', '.join(c.key for c in s.cities)}; poll {s.poll_seconds:.0f} s")
+    state: dict = {"basic": False}
+    print(f"polyweather-bot-starter {VERSION} · {'free public feed' if s.free else 'API key'} · "
+          f"{'paper trading' if s.dry_run else 'LIVE TRADING'} · {', '.join(c.key for c in s.cities)} · every {s.poll_seconds:.0f} s")
+    if s.free:
+        print(FREE_MODE_NOTE)
+    print(f"Same data in Claude or Cursor: {MCP_SERVER_URL}")
 
     while True:
         try:
@@ -501,8 +714,6 @@ def main() -> None:
                 time.sleep(e.retry_after)
         if args.once:
             return
-        if len(state["events"]) > 200:
-            state["events"].clear()  # yesterday's events; reloaded on demand
         time.sleep(s.poll_seconds)
 
 
