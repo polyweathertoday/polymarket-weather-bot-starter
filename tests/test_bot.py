@@ -108,7 +108,7 @@ class Errors(unittest.TestCase):
                              (403, {"error": "ip_not_allowed", "detail": "203.0.113.7"}), (429, {})]:
             self.assertIn(bot.DEVELOPERS_URL, str(bot.describe_polyweather_error(status, body, {"retry-after": "12"})))
         self.assertTrue(bot.describe_polyweather_error(401, {}, {}).fatal)
-        msg = "Your 100 free MCP calls have been used. Upgrade to Basic or Pro at https://www.polyweather.today/developers for unlimited access."
+        msg = "Your 100 free MCP calls have been used. Upgrade to Basic or Pro at https://www.polyweather.today/developers for higher monthly quotas and full API access."
         e = bot.describe_polyweather_error(402, {"error": "trial_exhausted", "message": msg}, {})
         self.assertTrue(e.fatal)
         self.assertEqual(str(e), msg + " (HTTP 402)")
