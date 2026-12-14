@@ -4,6 +4,7 @@ import io
 import math
 import sys
 import unittest
+from unittest import mock
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -22,22 +23,14 @@ def bucket(label, bid=None, ask=None):
     return bot.Bucket(label, lo, hi, "yes:" + label, "no:" + label, True, bid, ask)
 
 
-def public_payload(temps, high_c, wethr_first=True):
-    """/api/pub/{icao}-shaped payload; temps newest first, one METAR per hour."""
+def metar_payload(temps, high_c):
+    """One station as in sample_data/sample.json; temps newest first, one METAR per hour."""
     metars = []
-    if wethr_first:
-        metars.append({"_at": iso(NOW), "temperature_c": 30.0, "raw_ob": None, "source": "wethr"})
     for i, t in enumerate(temps):
         tg = f"T{'1' if t < 0 else '0'}{abs(round(t * 10)):03d}0011"
         at = NOW - timedelta(minutes=9) - timedelta(hours=i)
-        metars.append({"_at": iso(at), "temperature_c": round(t), "raw_ob": f"KLGA {at:%d%H%M}Z 31012KT 10SM FEW250 RMK AO2 {tg}", "source": "awc"})
-    return {
-        "metars": metars,
-        "daily_high": {"temperature_c": high_c, "_at": iso(NOW - timedelta(minutes=9))},
-        "runway_minutes": [{"_at": iso(NOW - timedelta(minutes=2)), "locked": True},
-                           {"_at": iso(NOW - timedelta(minutes=11)), "ends": {"04": 7.0, "22": 7.4}}],
-        "locked_window_minutes": 10,
-    }
+        metars.append({"_at": iso(at), "temperature_c": round(t), "raw_ob": f"KLGA {at:%d%H%M}Z 31012KT 10SM FEW250 RMK AO2 {tg}"})
+    return {"metars": metars, "daily_high": {"temperature_c": high_c, "_at": iso(NOW - timedelta(minutes=9))}}
 
 
 class Rules(unittest.TestCase):
@@ -63,17 +56,16 @@ class Rules(unittest.TestCase):
 
 
 class Observations(unittest.TestCase):
-    def test_public(self):
-        o = bot.observation_from_public("KLGA", public_payload([7.2, 6.1, 5.0, 4.4], 7.2))
-        self.assertEqual(o.current_c, 7.2)  # the wethr copy (30.0) is ignored
+    def test_metars(self):
+        o = bot.observation_from_metars("KLGA", metar_payload([7.2, 6.1, 5.0, 4.4], 7.2))
+        self.assertEqual(o.current_c, 7.2)  # from the T-group, not the whole-degree value
         self.assertEqual(o.current_src, "METAR T-group")
         self.assertAlmostEqual(o.trend_c_per_h, (7.2 - 4.4) / 3, places=3)  # 3 h of METARs
-        self.assertEqual((o.runway_c, o.runway_delay_min), (7.2, 10))  # locked tail skipped
 
     def test_api(self):
         win = {"points": [{"at": iso(NOW - timedelta(minutes=i)), "mean": 8.0 - i * 0.02} for i in range(30)]}
         o = bot.observation_from_api("KLGA", {"daily_high_c": 8.0, "daily_high_at": iso(NOW), "metar_temp_c": 7.2}, win)
-        self.assertEqual((o.current_c, o.current_src, o.runway_delay_min), (8.0, "runway sensors", 0))
+        self.assertEqual((o.current_c, o.current_src), (8.0, "runway sensors"))
         self.assertAlmostEqual(o.trend_c_per_h, 1.2, places=3)
 
 
@@ -81,14 +73,14 @@ class Model(unittest.TestCase):
     nyc = [bucket(x) for x in ["45°F or below", "46-47°F", "48-49°F", "50-51°F", "52-53°F", "54-55°F", "56°F or higher"]]
 
     def test_probabilities_sum_to_one(self):
-        o = bot.observation_from_public("KLGA", public_payload([7.2, 6.1, 5.0], 7.2))
+        o = bot.observation_from_metars("KLGA", metar_payload([7.2, 6.1, 5.0], 7.2))
         p = bot.bracket_probabilities(bot.CITIES["nyc"], self.nyc, o, NOW)
         self.assertAlmostEqual(sum(p), 1.0, places=6)
         self.assertGreater(p[4], p[0])  # warming morning: mass above the current high
 
     def test_decided_brackets(self):
         # 15.6 °C = 60.08 °F → 60 °F: every bracket below is dead, "56°F or higher" has won.
-        o = bot.observation_from_public("KLGA", public_payload([15.6], 15.6))
+        o = bot.observation_from_metars("KLGA", metar_payload([15.6], 15.6))
         p = bot.bracket_probabilities(bot.CITIES["nyc"], self.nyc, o, NOW)
         self.assertEqual(p[:-1], [0.0] * 6)
         self.assertAlmostEqual(p[-1], 1.0)
@@ -99,7 +91,7 @@ class Model(unittest.TestCase):
     def test_signals_and_book(self):
         city = bot.CITIES["london"]
         bs = [bucket("6°C or below", bid=0.10, ask=0.12), bucket("7°C", bid=0.01, ask=0.02), bucket("8°C"), bucket("9°C"), bucket("10°C or higher")]
-        o = bot.observation_from_public("EGLC", public_payload([9.4], 9.4))
+        o = bot.observation_from_metars("EGLC", metar_payload([9.4], 9.4))
         sigs = bot.candidate_signals(city, bs, bot.bracket_probabilities(city, bs, o, NOW), o, margin=1, min_edge=0.05)
         got = {(s.bucket.label, s.action, s.locked) for s in sigs}
         self.assertIn(("6°C or below", "BUY_NO", True), got)  # NO ask = 1 - 0.10
@@ -112,11 +104,14 @@ class Model(unittest.TestCase):
 
 class Errors(unittest.TestCase):
     def test_messages_point_to_developers(self):
-        for status, body in [(401, {"error": "invalid_api_key"}), (401, {"error": "login_required"}), (402, {}),
+        for status, body in [(401, {"error": "invalid_api_key"}), (402, {}), (402, {"error": "trial_exhausted"}),
                              (403, {"error": "ip_not_allowed", "detail": "203.0.113.7"}), (429, {})]:
             self.assertIn(bot.DEVELOPERS_URL, str(bot.describe_polyweather_error(status, body, {"retry-after": "12"})))
         self.assertTrue(bot.describe_polyweather_error(401, {}, {}).fatal)
-        self.assertFalse(bot.describe_polyweather_error(401, {"error": "login_required"}, {}).fatal)
+        msg = "Your 100 free MCP calls have been used. Upgrade to Basic or Pro at https://www.polyweather.today/developers for unlimited access."
+        e = bot.describe_polyweather_error(402, {"error": "trial_exhausted", "message": msg}, {})
+        self.assertTrue(e.fatal)
+        self.assertEqual(str(e), msg + " (HTTP 402)")
         self.assertEqual(bot.describe_polyweather_error(429, {}, {"retry-after": "12"}).retry_after, 12)
         self.assertTrue(bot.describe_polyweather_error(403, {}, {"x-vercel-mitigated": "deny"}).fatal)
 
@@ -124,47 +119,48 @@ class Errors(unittest.TestCase):
 class FakePolyWeather:
     """Stands in for bot.PolyWeather; records which endpoints were used."""
 
-    def __init__(self, payloads):
-        self.payloads, self.calls = payloads, []
+    def __init__(self, latest, windows, trial_remaining=None):
+        self.latest, self.windows, self.calls = latest, windows, []
+        self.trial_remaining = trial_remaining
 
-    def public(self, icao):
-        self.calls.append(f"/api/pub/{icao}")
-        return self.payloads[icao]
+    def latest_all(self):
+        self.calls.append("/weather/latest")
+        return {"cities": self.latest}
+
+    def window(self, icao, limit=30):
+        self.calls.append(f"/weather/{icao}/window")
+        return self.windows[icao]
 
 
 class EndToEnd(unittest.TestCase):
-    def test_free_mode_simulation(self):
+    def test_sample_mode_offline(self):
+        """No key: the bundled sample runs a full scan with no network at all."""
         s = bot.Settings(api_key="", dry_run=True, cities=[bot.CITIES["nyc"], bot.CITIES["london"]])
-        pw = FakePolyWeather({"KLGA": public_payload([7.2, 6.1, 5.0], 7.2), "EGLC": public_payload([9.4, 9.0], 9.4)})
-        markets = {
-            "highest-temperature-in-nyc-on-december-14-2026": [
-                bucket("45°F or below", 0.02, 0.03), bucket("46-47°F", 0.08, 0.10), bucket("48-49°F", 0.15, 0.17),
-                bucket("50-51°F", 0.25, 0.27), bucket("52-53°F", 0.08, 0.10), bucket("54-55°F", 0.10, 0.12),
-                bucket("56°F or higher", 0.05, 0.07)],
-            "highest-temperature-in-london-on-december-14-2026": [
-                bucket("6°C or below", 0.10, 0.12), bucket("7°C", 0.01, 0.02), bucket("8°C", 0.02, 0.03),
-                bucket("9°C", 0.50, 0.55), bucket("10°C or higher", 0.30, 0.35)],
-        }
-
-        def books(token):
-            price = "0.10" if token.startswith("yes:") else "0.90"
-            return {"asks": [{"price": price, "size": "100"}], "tick_size": "0.01", "min_order_size": "5"}
-
         out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            sigs = bot.run_once(s, pw, bot.Executor(s), {}, now=NOW, buckets_for=lambda slug: markets[slug], book_for=books)
+        with contextlib.redirect_stdout(out), mock.patch.object(bot, "_http_json_h", side_effect=AssertionError("network")):
+            sigs = bot.run_sample(s)
         text = out.getvalue()
-        self.assertEqual(pw.calls, ["/api/pub/KLGA", "/api/pub/EGLC"])  # one station per request, never /latest
-        self.assertIn("FREE · paper", text)
+        self.assertIn("SAMPLE · offline paper", text)
         self.assertIn("METAR T-group", text)
-        self.assertIn("10 min behind", text)
         self.assertIn("model  ", text)
         self.assertTrue(any(sg.bucket.label == "52-53°F" and sg.action == "BUY_YES" and not sg.locked for sg in sigs), text)
         self.assertTrue(any(sg.bucket.label == "6°C or below" and sg.action == "BUY_NO" and sg.locked for sg in sigs), text)
         self.assertIn("paper: would BUY", text)
         self.assertNotIn("ORDER sent", text)
 
-    def test_settings_free_mode_never_trades(self):
+    def test_key_mode_with_free_key(self):
+        s = bot.Settings(api_key="pmw_live_x", dry_run=True, cities=[bot.CITIES["nyc"]])
+        win = {"points": [{"at": iso(NOW - timedelta(minutes=i)), "mean": 7.2 - i * 0.02} for i in range(30)]}
+        pw = FakePolyWeather([{"city": "KLGA", "daily_high_c": 7.2, "daily_high_at": iso(NOW - timedelta(minutes=9))}],
+                             {"KLGA": win}, trial_remaining=93)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            bot.run_once(s, pw, bot.Executor(s), {}, now=NOW, buckets_for=lambda slug: [], book_for=lambda t: {})
+        self.assertEqual(pw.calls, ["/weather/latest", "/weather/KLGA/window"])
+        self.assertIn("runway sensors", out.getvalue())
+        self.assertIn("free key: 93 of 100 calls left", out.getvalue())
+
+    def test_settings_sample_mode_never_trades(self):
         env = {"POLYWEATHER_API_KEY": "", "DRY_RUN": "false"}
         old = {k: bot.os.environ.get(k) for k in env}
         bot.os.environ.update(env)
@@ -177,7 +173,7 @@ class EndToEnd(unittest.TestCase):
                     bot.os.environ.pop(k, None)
                 else:
                     bot.os.environ[k] = v
-        self.assertTrue(s.free and s.dry_run)
+        self.assertTrue(s.sample and s.dry_run)
 
 
 if __name__ == "__main__":

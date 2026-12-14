@@ -1,0 +1,113 @@
+{
+ "about": "Bundled sample data for offline runs without POLYWEATHER_API_KEY. Illustrative values, not real observations or real market prices. Get a free API key with 100 real-time calls at https://www.polyweather.today/developers",
+ "as_of": "2026-12-14T15:00:00Z",
+ "stations": {
+  "KLGA": {
+   "metars": [
+    {
+     "_at": "2026-12-14T14:51:00Z",
+     "temperature_c": 7.2,
+     "raw_ob": "METAR KLGA 141451Z 31012KT 10SM FEW250 07/M01 A3012 RMK AO2 T00721011"
+    },
+    {
+     "_at": "2026-12-14T13:51:00Z",
+     "temperature_c": 6.1,
+     "raw_ob": "METAR KLGA 141351Z 31012KT 10SM FEW250 06/M01 A3012 RMK AO2 T00611011"
+    },
+    {
+     "_at": "2026-12-14T12:51:00Z",
+     "temperature_c": 5.0,
+     "raw_ob": "METAR KLGA 141251Z 31012KT 10SM FEW250 05/M01 A3012 RMK AO2 T00501011"
+    }
+   ],
+   "daily_high": {
+    "temperature_c": 7.2,
+    "_at": "2026-12-14T14:51:00Z"
+   }
+  },
+  "EGLC": {
+   "metars": [
+    {
+     "_at": "2026-12-14T14:51:00Z",
+     "temperature_c": 9.4,
+     "raw_ob": "METAR EGLC 141451Z 24008KT 10SM FEW250 09/04 A3012 RMK AO2 T00940044"
+    },
+    {
+     "_at": "2026-12-14T13:51:00Z",
+     "temperature_c": 9.0,
+     "raw_ob": "METAR EGLC 141351Z 24008KT 10SM FEW250 09/04 A3012 RMK AO2 T00900044"
+    }
+   ],
+   "daily_high": {
+    "temperature_c": 9.4,
+    "_at": "2026-12-14T14:51:00Z"
+   }
+  }
+ },
+ "markets": {
+  "nyc": [
+   {
+    "label": "45°F or below",
+    "yes_bid": 0.02,
+    "yes_ask": 0.03
+   },
+   {
+    "label": "46-47°F",
+    "yes_bid": 0.08,
+    "yes_ask": 0.1
+   },
+   {
+    "label": "48-49°F",
+    "yes_bid": 0.15,
+    "yes_ask": 0.17
+   },
+   {
+    "label": "50-51°F",
+    "yes_bid": 0.25,
+    "yes_ask": 0.27
+   },
+   {
+    "label": "52-53°F",
+    "yes_bid": 0.08,
+    "yes_ask": 0.1
+   },
+   {
+    "label": "54-55°F",
+    "yes_bid": 0.1,
+    "yes_ask": 0.12
+   },
+   {
+    "label": "56°F or higher",
+    "yes_bid": 0.05,
+    "yes_ask": 0.07
+   }
+  ],
+  "london": [
+   {
+    "label": "6°C or below",
+    "yes_bid": 0.1,
+    "yes_ask": 0.12
+   },
+   {
+    "label": "7°C",
+    "yes_bid": 0.01,
+    "yes_ask": 0.02
+   },
+   {
+    "label": "8°C",
+    "yes_bid": 0.02,
+    "yes_ask": 0.03
+   },
+   {
+    "label": "9°C",
+    "yes_bid": 0.5,
+    "yes_ask": 0.55
+   },
+   {
+    "label": "10°C or higher",
+    "yes_bid": 0.3,
+    "yes_ask": 0.35
+   }
+  ]
+ }
+}

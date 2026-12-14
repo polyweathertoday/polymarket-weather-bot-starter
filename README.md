@@ -2,12 +2,11 @@
 
 A small, readable Python bot that pairs **[PolyWeather](https://www.polyweather.today)** airport observations with **Polymarket**'s daily "Highest temperature in &lt;city&gt;" markets. It prices every temperature bracket and prints the ones the market misprices.
 
-Free mode needs no API key and nothing to install. You can clone it and see a full simulation within a minute.
+**Get a free API key with 100 real-time calls:** sign in at **https://www.polyweather.today/developers**. No card, and the free key works from any network.
 
 ```
-[2026-12-14 15:00:00Z] 2 cities (FREE · paper)
+[2026-12-14 15:00:00Z] 2 cities (SAMPLE · offline paper)
   KLGA  nyc      high 7.2°C → 45°F · now 7.2°C (METAR T-group, 14:51Z) · trend +1.1°C/h
-      runway sensors 7.2°C at 14:49Z (public feed: 10 min behind)
       model  46-47°F 4% · 48-49°F 13% · 50-51°F 24% · 52-53°F 28% · 54-55°F 20% · 56°F or higher 11%
       SIGNAL BUY_YES 52-53°F         fair 0.28  ask 0.100  edge +0.18  (model)
       paper: would BUY 50 @ 0.1 ≈ $5.00
@@ -16,29 +15,31 @@ Free mode needs no API key and nothing to install. You can clone it and see a fu
       paper: would BUY 5.55 @ 0.9 ≈ $5.00
 ```
 
-The output above comes from the test fixtures, not from real trades.
+The output above (shortened) comes from the bundled sample data, not from real observations or trades.
 
 ## Quickstart
 
-### Free mode: paper trading, no key, no install
+Requires Python 3.9 or newer. Nothing to install.
+
+### Try it offline: sample data, no key
 
 ```bash
 git clone https://github.com/polyweathertoday/polymarket-weather-bot-starter.git
 cd polymarket-weather-bot-starter
+python3 bot.py --once
+```
+
+Without a key the bot runs one scan over [`sample_data/sample.json`](sample_data/sample.json): bundled METARs, daily highs and bracket quotes for New York and London. No network, paper only. It shows the settlement rounding and bracket math end to end.
+
+### Real-time data: free API key
+
+```bash
+cp .env.example .env         # set POLYWEATHER_API_KEY=pmw_live_…
 python3 bot.py --once        # one scan
 python3 bot.py               # scan every 60 s
 ```
 
-Requires Python 3.9 or newer. The bot reads the free public feed (`/api/pub/{icao}`), one station per request. Runway-sensor readings on that feed are held back 10 minutes, so every signal stays on paper.
-
-### Key mode: real-time data
-
-```bash
-cp .env.example .env         # set POLYWEATHER_API_KEY=pmw_live_…
-python3 bot.py --once
-```
-
-Get a key at **https://www.polyweather.today/developers**. Each key works only from the IP addresses you add to it, so add the public IP of the machine that runs the bot.
+Each scan uses one call for all cities plus one per city for the runway-sensor trend, so the default four cities use 5 calls per scan. On the free key (100 calls in total), use `--once` and a short `CITIES` list; the bot prints how many free calls are left. Basic and Pro keys work from the IP addresses you add to them, so add the public IP of the machine that runs the bot.
 
 ### Live orders (optional)
 
@@ -50,27 +51,24 @@ python3 bot.py
 
 Live mode places an order only for **locked** signals, where what has already been observed has decided the bracket. Model signals always stay on paper. `--dry-run` forces paper trading whatever `.env` says.
 
-## Free vs. paid data
+## Plans
 
-| | Free (no key) | API Basic | API Pro |
+| | Free key | API Basic ($49/mo) | API Pro ($99/mo) |
 |---|---|---|---|
-| Endpoint | `/api/pub/{icao}`, one station per request | `/api/open/v1` | `/api/open/v1` |
+| Calls | 100 in total | 60/min · 100,000/mo | 300/min · 1,000,000/mo |
 | METARs with 0.1 °C T-group, running daily high | ✓ | ✓ | ✓ |
-| Minute-level runway sensors | 10 minutes behind | Real time (`/{icao}/window`) | Real time (`/{icao}/window`) |
-| All cities in one call (`/weather/latest`) | — | — (bot uses per-city calls) | ✓ |
-| NWS climate reports (US stations) | — | — | ✓ |
-| Rate limit | Shared public limit | 60 req/min | 300 req/min |
-| IP allowlist | — | 1 IP | Up to 3 IPs |
-| Live orders from this bot | — (paper only) | ✓ | ✓ |
+| Minute-level runway sensors | Real time | Real time | Real time |
+| All cities in one call (`/weather/latest`) | ✓ | — (bot uses per-city calls) | ✓ |
+| Works from | Any IP | 1 fixed IP | Up to 3 fixed IPs |
 
-Plans and prices: https://www.polyweather.today/developers
+Sign up and plans: https://www.polyweather.today/developers
 
 ## How it works
 
 | Step | Source |
 |---|---|
-| Running daily high, latest METAR (T-group), recent trend | Free: `GET /api/pub/{icao}`. Key: `GET /api/open/v1/weather/latest` (API Pro; per-city `/{icao}/latest` on Basic). |
-| Minute-level runway-sensor trend (key mode) | `GET /api/open/v1/weather/{icao}/window?limit=30` |
+| Running daily high, latest METAR, current temperature | `GET /api/open/v1/weather/latest` (free key and Pro; per-city `/{icao}/latest` on Basic). Without a key: `sample_data/sample.json`. |
+| Minute-level runway-sensor trend | `GET /api/open/v1/weather/{icao}/window?limit=30` |
 | Today's event, its brackets and quotes | `GET https://gamma-api.polymarket.com/events?slug=highest-temperature-in-{city}-on-{month}-{day}-{year}` |
 | Order-book check before each signal | `GET https://clob.polymarket.com/book?token_id=…` |
 | Live orders | `py-clob-client` |
@@ -91,8 +89,8 @@ All settings are optional; see [`.env.example`](.env.example).
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `POLYWEATHER_API_KEY` | — | Empty = free mode. |
-| `DRY_RUN` | `true` | `false` sends locked signals as real orders (key mode only). |
+| `POLYWEATHER_API_KEY` | — | Your key from https://www.polyweather.today/developers (free sign-up: 100 calls). Empty = offline sample data. |
+| `DRY_RUN` | `true` | `false` sends locked signals as real orders (needs a key). |
 | `CITIES` | `nyc,chicago,miami,london` | Any of `nyc, chicago, miami, atlanta, dallas, seattle, london, toronto, paris, seoul, tokyo`. |
 | `POLL_SECONDS` | `60` | Seconds between scans (minimum 30; data updates about once a minute). |
 | `MIN_EDGE` | `0.05` | Flag a bracket when fair value minus the best ask is at least this. |
@@ -108,13 +106,13 @@ Never commit `.env`; it is already in `.gitignore`.
 python3 -m unittest discover -s tests
 ```
 
-The tests are offline and use only the standard library. They cover the rounding rule (using the examples from the market rules), bracket parsing, T-group decoding, both data feeds, the model, signals, error messages, and a full free-mode scan with stubbed network calls.
+The tests are offline and use only the standard library. They cover the rounding rule (using the examples from the market rules), bracket parsing, T-group decoding, both data paths, the model, signals, error messages (including the free key's "calls used" message), and a full offline scan over the bundled sample.
 
 ## Also from PolyWeather
 
-- **[@polyweathertoday/mcp-server](https://www.npmjs.com/package/@polyweathertoday/mcp-server):** the same data inside Claude, Cursor and other AI assistants.
+- **[@polyweathertoday/mcp-server](https://www.npmjs.com/package/@polyweathertoday/mcp-server):** the same data inside Claude, Cursor and other AI assistants, with the same free key.
   ```bash
-  claude mcp add polyweather -- npx -y @polyweathertoday/mcp-server
+  claude mcp add polyweather --env POLYWEATHER_API_KEY=pmw_live_… -- npx -y @polyweathertoday/mcp-server
   ```
 - API reference: https://www.polyweather.today/docs · OpenAPI: https://www.polyweather.today/openapi.json
 
